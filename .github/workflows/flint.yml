@@ -1,0 +1,219 @@
+name: Build flint
+
+# Flint (Mykol-Word/flint): deterministic texture encoders, wrapped by shims/flint as drop-in replacements for two
+# DLLs the engine loads:
+#   bc7enc               - BC7, the three entry points of the BC7E shim (InitalizeModule, GetProfile_BC7,
+#                          CompressBlocks) with the same bc7e_compress_block_params layout, plus CompressBlocksBulk
+#                          for whole mips at once
+#   ati_compress_wrapper - DXT1/DXT3/DXT5/BC4/BC5 from ARGB_8888 and back, the two ATI_TC_*_Wrapper entry points
+# Integer arithmetic only, so every platform and compiler produces the same bytes. x64 builds select palette
+# entries with SSE2 and ARM64 builds with NEON; Flint's self-test checks that build, and a plain C++ build, against
+# one table of output hashes, so a mismatch fails the build.
+#
+# Both libraries also encode on the GPU, through Vulkan compute shaders that are integer-only too: BC7 for
+# CompressBlocksBulk and large CompressBlocks calls, BC1 to BC5 for large images. Vulkan is loaded at run time, so
+# nothing new is linked, and without it everything runs on the CPU. The self-test checks the GPU path against the
+# same hashes on Mesa's lavapipe (Windows and Linux), and on MoltenVK where the macOS runner can run it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lib_version:
+        description: 'Mykol-Word/flint branch or commit SHA'
+        required: true
+        default: '8550cebd12ab4c20ed6303d99b10cc75d71b9b62'
+  push:
+    tags: ['flint-*']
+
+env:
+  GLSLANG_VERSION: '16.5.0'          # Khronos' release; Linux and macOS use their packaged glslang
+  VULKAN_HEADERS_VERSION: 'v1.4.313'
+  VULKAN_LOADER_VERSION: 'v1.4.313'  # this repo's release, for the Windows GPU check
+  LAVAPIPE_VERSION: '26.2.4'         # this repo's release, for the Windows GPU check
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      lib_version: ${{ steps.ver.outputs.lib_version }}
+      release_tag: ${{ steps.ver.outputs.release_tag }}
+    steps:
+      - id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then V="${GITHUB_REF_NAME#flint-}"; else V="${{ inputs.lib_version }}"; fi
+          echo "lib_version=$V" >> $GITHUB_OUTPUT
+          echo "release_tag=flint-$V" >> $GITHUB_OUTPUT
+
+  build:
+    needs: setup
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # gpu: whether the self-test must run its GPU check (on lavapipe), or runs it only if it finds a device
+          - { os: windows-latest, platform: win64, gpu: required }
+          - { os: ubuntu-24.04,   platform: linuxsteamrt64, gpu: optional, container: 'registry.gitlab.steamos.cloud/steamrt/steamrt4/sdk:4.0.20260805.254769' }
+          - { os: ubuntu-24.04-arm, platform: linuxsteamrtarm64, gpu: required }
+          - { os: macos-26,         platform: osxarm64, gpu: optional }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    name: ${{ matrix.platform }}
+
+    steps:
+      - name: Prepare Steam Runtime container
+        if: matrix.container != ''
+        shell: bash
+        run: |
+          apt-get -o APT::Update::Error-Mode=any update -qq
+          apt-get install -y --no-install-recommends sudo git-lfs ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-msvc
+        if: runner.os == 'Windows'
+        with:
+          toolset: '14.44.35207'
+
+      # glslang compiles the shaders; lavapipe (Mesa's software Vulkan driver) lets the self-test run them
+      - name: Install glslang and lavapipe (Linux)
+        if: runner.os == 'Linux' && matrix.container == ''
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update -qq
+          sudo apt-get install -y --no-install-recommends glslang-tools libvulkan1 mesa-vulkan-drivers
+
+      - name: Install glslang (Steam Runtime container)
+        if: matrix.container != ''
+        shell: bash
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/glslang.zip" "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG_VERSION/glslang-$GLSLANG_VERSION-linux-x86_64-release.zip"
+          python3 -m zipfile -e "$RUNNER_TEMP/glslang.zip" "$RUNNER_TEMP/glslang"
+          chmod +x "$RUNNER_TEMP"/glslang/bin/*
+          echo "$RUNNER_TEMP/glslang/bin" >> "$GITHUB_PATH"
+
+      - name: Install glslang and MoltenVK (macOS)
+        if: runner.os == 'macOS'
+        run: brew install glslang molten-vk
+
+      - name: Fetch Vulkan headers and Flint
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$VULKAN_HEADERS_VERSION" https://github.com/KhronosGroup/Vulkan-Headers.git "$GITHUB_WORKSPACE/vulkan-headers"
+          git clone https://github.com/Mykol-Word/flint "$GITHUB_WORKSPACE/flint"
+          git -C "$GITHUB_WORKSPACE/flint" checkout ${{ needs.setup.outputs.lib_version }}
+
+      - name: Build (Unix)
+        if: runner.os != 'Windows'
+        working-directory: flint
+        run: |
+          set -e
+          CXX=${CXX:-c++}
+          # packaged glslang calls itself glslangValidator; Khronos' newer builds only glslang
+          GLSLANG=$(command -v glslangValidator || command -v glslang)
+          $GLSLANG -V --target-env vulkan1.1 --vn kFlintBc7Spirv -o src/flint_bc7_spirv.h src/shaders/flint_bc7.comp
+          $GLSLANG -V --target-env vulkan1.1 --vn kFlintBcnSpirv -o src/flint_bcn_spirv.h src/shaders/flint_bcn.comp
+          shims="$GITHUB_WORKSPACE/shims/flint"
+          F="-std=c++17 -O2 -fPIC -fvisibility=hidden -Isrc -I$GITHUB_WORKSPACE/vulkan-headers/include"
+          GPU="src/flint_vulkan.cpp src/flint_bc7_gpu.cpp src/flint_bcn_gpu.cpp"
+          $CXX $F -c src/flint_bc7.cpp src/flint_bcn.cpp $GPU "$shims/flint_bc7enc_shim.cpp" "$shims/flint_ati_shim.cpp" tests/flint_selftest.cpp
+          ext=so; ld=-Wl,--no-undefined; nmf="-D --defined-only"; libs="-ldl -lpthread"
+          if [ "$RUNNER_OS" = macOS ]; then ext=dylib; nmf=-gU; libs=-lpthread; fi
+          lib="$GITHUB_WORKSPACE/dist/lib"
+          mkdir -p "$lib" "$GITHUB_WORKSPACE/dist/include"
+          cp src/flint_bc7.h src/flint_bcn.h "$GITHUB_WORKSPACE/dist/include/"
+          [ "$RUNNER_OS" = macOS ] && ld="-Wl,-install_name,@rpath/libbc7enc.$ext"
+          $CXX -shared $ld -o "$lib/libbc7enc.$ext" flint_bc7.o flint_bc7_gpu.o flint_vulkan.o flint_bc7enc_shim.o $libs
+          [ "$RUNNER_OS" = macOS ] && ld="-Wl,-install_name,@rpath/libati_compress_wrapper.$ext"
+          $CXX -shared $ld -o "$lib/libati_compress_wrapper.$ext" flint_bcn.o flint_bcn_gpu.o flint_vulkan.o flint_ati_shim.o $libs
+          # The loaders fail fatally if an entry point is missing, so prove they are there.
+          for sym in InitalizeModule GetProfile_BC7 CompressBlocks CompressBlocksBulk; do
+            nm $nmf "$lib/libbc7enc.$ext" | grep -q $sym || { echo "libbc7enc is missing $sym"; exit 1; }
+          done
+          for sym in ATI_TC_CalculateBufferSize_Wrapper ATI_TC_ConvertTexture_Wrapper; do
+            nm $nmf "$lib/libati_compress_wrapper.$ext" | grep -q $sym || { echo "libati_compress_wrapper is missing $sym"; exit 1; }
+          done
+          gpu=
+          if [ "${{ matrix.gpu }}" = required ]; then gpu=--gpu; fi
+          if [ "$RUNNER_OS" = macOS ]; then export DYLD_LIBRARY_PATH="$(brew --prefix)/lib"; fi
+          $CXX -o flint_selftest flint_selftest.o flint_bc7.o flint_bcn.o flint_vulkan.o flint_bc7_gpu.o flint_bcn_gpu.o $libs
+          ./flint_selftest $gpu
+          mkdir -p scalar
+          $CXX $F -DFLINT_SCALAR -o scalar/flint_selftest tests/flint_selftest.cpp src/flint_bc7.cpp src/flint_bcn.cpp $GPU $libs
+          ./scalar/flint_selftest $gpu
+
+      # /MD: these ship as DLLs loaded at runtime, so they own their own CRT.
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: flint
+        run: |
+          $tools = "$env:RUNNER_TEMP\tools"
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          Invoke-WebRequest "https://github.com/KhronosGroup/glslang/releases/download/$env:GLSLANG_VERSION/glslang-$env:GLSLANG_VERSION-windows-x86_64-release.zip" -OutFile "$tools\glslang.zip"
+          Expand-Archive "$tools\glslang.zip" "$tools\glslang"
+          $glslang = ( Get-ChildItem "$tools\glslang" -Recurse -Filter glslang.exe | Select-Object -First 1 ).FullName
+          & $glslang -V --target-env vulkan1.1 --vn kFlintBc7Spirv -o src/flint_bc7_spirv.h src/shaders/flint_bc7.comp
+          if ($LASTEXITCODE -ne 0) { throw "glslang flint_bc7 failed" }
+          & $glslang -V --target-env vulkan1.1 --vn kFlintBcnSpirv -o src/flint_bcn_spirv.h src/shaders/flint_bcn.comp
+          if ($LASTEXITCODE -ne 0) { throw "glslang flint_bcn failed" }
+
+          $shims = "$env:GITHUB_WORKSPACE\shims\flint"
+          $F = '/nologo','/O2','/MD','/EHsc','/std:c++17','/W3','/Isrc',"/I$env:GITHUB_WORKSPACE\vulkan-headers\include"
+          $gpu = 'src\flint_vulkan.cpp', 'src\flint_bc7_gpu.cpp', 'src\flint_bcn_gpu.cpp'
+          $gpuObjects = 'flint_vulkan.obj', 'flint_bc7_gpu.obj', 'flint_bcn_gpu.obj'
+          cl @F /c src\flint_bc7.cpp src\flint_bcn.cpp @gpu "$shims\flint_bc7enc_shim.cpp" "$shims\flint_ati_shim.cpp" tests\flint_selftest.cpp
+          if ($LASTEXITCODE -ne 0) { throw "cl failed" }
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\dist\lib", "$env:GITHUB_WORKSPACE\dist\include" | Out-Null
+          Copy-Item src\flint_bc7.h, src\flint_bcn.h "$env:GITHUB_WORKSPACE\dist\include"
+          link /nologo /DLL /OUT:"$env:GITHUB_WORKSPACE\dist\lib\bc7enc.dll" /IMPLIB:"$env:GITHUB_WORKSPACE\dist\lib\bc7enc.lib" `
+            flint_bc7.obj flint_bc7_gpu.obj flint_vulkan.obj flint_bc7enc_shim.obj
+          if ($LASTEXITCODE -ne 0) { throw "link bc7enc failed" }
+          link /nologo /DLL /OUT:"$env:GITHUB_WORKSPACE\dist\lib\ati_compress_wrapper.dll" /IMPLIB:"$env:GITHUB_WORKSPACE\dist\lib\ati_compress_wrapper.lib" `
+            flint_bcn.obj flint_bcn_gpu.obj flint_vulkan.obj flint_ati_shim.obj
+          if ($LASTEXITCODE -ne 0) { throw "link ati_compress_wrapper failed" }
+          # The loaders fail fatally if an entry point is missing, so prove they are there.
+          $dumpbin = (Get-Command dumpbin -ErrorAction SilentlyContinue)
+          if ( $dumpbin )
+          {
+            $exports = & dumpbin /exports "$env:GITHUB_WORKSPACE\dist\lib\bc7enc.dll" | Out-String
+            foreach ( $sym in @('InitalizeModule', 'GetProfile_BC7', 'CompressBlocks', 'CompressBlocksBulk') ) { if ( $exports -notmatch $sym ) { throw "bc7enc.dll is missing $sym" } }
+            $exports = & dumpbin /exports "$env:GITHUB_WORKSPACE\dist\lib\ati_compress_wrapper.dll" | Out-String
+            foreach ( $sym in @('ATI_TC_CalculateBufferSize_Wrapper', 'ATI_TC_ConvertTexture_Wrapper') ) { if ( $exports -notmatch $sym ) { throw "ati_compress_wrapper.dll is missing $sym" } }
+          }
+          link /nologo /OUT:flint_selftest.exe flint_selftest.obj flint_bc7.obj flint_bcn.obj @gpuObjects
+          if ($LASTEXITCODE -ne 0) { throw "link selftest failed" }
+          New-Item -ItemType Directory -Force scalar | Out-Null
+          cl @F /DFLINT_SCALAR /Foscalar\ /Fescalar\flint_selftest.exe tests\flint_selftest.cpp src\flint_bc7.cpp src\flint_bcn.cpp @gpu
+          if ($LASTEXITCODE -ne 0) { throw "cl scalar selftest failed" }
+
+          # The GPU check runs on lavapipe, through this repo's Vulkan loader placed beside the tests. CI runs elevated,
+          # where the loader ignores VK_DRIVER_FILES, so lavapipe is registered as a driver instead.
+          $releases = 'https://github.com/Facepunch/sbox-thirdparty/releases/download'
+          Invoke-WebRequest "$releases/vulkan-loader-$env:VULKAN_LOADER_VERSION/vulkan-loader-$env:VULKAN_LOADER_VERSION-win64.zip" -OutFile "$tools\vulkan-loader.zip"
+          Expand-Archive "$tools\vulkan-loader.zip" "$tools\vulkan-loader"
+          Invoke-WebRequest "$releases/lavapipe-$env:LAVAPIPE_VERSION/lavapipe-$env:LAVAPIPE_VERSION-win64.zip" -OutFile "$tools\lavapipe.zip"
+          Expand-Archive "$tools\lavapipe.zip" "$tools\lavapipe"
+          $loader = ( Get-ChildItem "$tools\vulkan-loader" -Recurse -Filter vulkan-1.dll | Select-Object -First 1 ).FullName
+          Copy-Item $loader .
+          Copy-Item $loader scalar
+          $icd = ( Get-ChildItem "$tools\lavapipe" -Recurse -Filter lvp_icd.json | Select-Object -First 1 ).FullName
+          $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          if ( -not ( Test-Path $drivers ) ) { New-Item -Path $drivers -Force | Out-Null }
+          New-ItemProperty -Path $drivers -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
+
+          ./flint_selftest.exe --gpu
+          if ($LASTEXITCODE -ne 0) { throw "flint selftest failed" }
+          ./scalar/flint_selftest.exe --gpu
+          if ($LASTEXITCODE -ne 0) { throw "flint scalar selftest failed" }
+
+      - uses: ./.github/actions/collect-package-upload
+        with:
+          lib_name: flint
+          lib_version: ${{ needs.setup.outputs.lib_version }}
+          platform: ${{ matrix.platform }}
+
+  release:
+    needs: [setup, build]
+    uses: ./.github/workflows/_release.yml
+    with:
+      release_tag: ${{ needs.setup.outputs.release_tag }}
+      display_name: "flint ${{ needs.setup.outputs.lib_version }}"

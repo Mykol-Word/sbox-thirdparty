@@ -23,6 +23,7 @@ Versions below are each workflow's default; what sbox actually consumes is pinne
 | [embree](https://github.com/embree/embree) | v3.13.5 | CPU raytracing |
 | [ispc_texcomp](https://github.com/GameTechDev/ISPCTextureCompressor) | master | BC6H/ASTC/BC1/BC3 compression |
 | [bc7enc](https://github.com/richgel999/bc7enc_rdo) | b9438627 | BC7E compression |
+| [flint](https://github.com/Mykol-Word/flint) | 8550cebd | Deterministic BC7/BC1/BC3/BC4/BC5 compression |
 | [glslang](https://github.com/KhronosGroup/glslang) | 14.3.0 | SPVRemapper, plus the SPIRV-Tools it builds as a subproject |
 | [slang](https://github.com/shader-slang/slang) | v2026.14 | Slang shader compiler |
 | [dxc](https://github.com/microsoft/DirectXShaderCompiler) | v1.9.2607 | HLSL preprocessing |
@@ -105,5 +106,10 @@ sbox's `engine/Tools/SboxBuild/Native/RemoteDeps.cs` so cached checkouts fetch t
   `RemoteDeps.cs` version; the old `bc7enc-main` release remains usable by existing checkouts.
   The build applies the unsigned-decrement workaround from upstream PR #29 for ARM targets.
   Its C ABI DLL uses MSVC 14.44 to keep the runtime requirement below the engine's toolset.
+- **flint** builds Flint's deterministic BC7, DXT1/DXT3/DXT5 and BC4/BC5 encoders as drop-ins for `bc7enc`
+  (the three BC7E entry points) and `ati_compress_wrapper` (the two `ATI_TC_*_Wrapper` entry points), through the
+  wrappers in `shims/flint`. Large images and `CompressBlocksBulk` calls also encode on the GPU through Vulkan
+  compute shaders, loaded at run time, to the same bytes. Each platform's build runs Flint's self-test, on the CPU
+  and through the GPU path (lavapipe on CI).
 
 Anything more specific is commented in the workflow that needs it.
